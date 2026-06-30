@@ -72,6 +72,16 @@ CLIENT_ALIASES = [
     {"default vendor", "default customer", "default"},
 ]
 
+# "Regular networks" (marketplaces). Used only as a fallback to decide whether a
+# TicketVault-only client should show a synthesized " (C)" QBO name when that
+# client doesn't appear in any uploaded QBO report. Names already present in QBO
+# use their actual form. Keys are normalized (lowercase, no " (C)").
+NETWORKS = {
+    "gametime", "gotickets", "seatgeek", "stubhub", "ticketnetwork", "ticketsnow",
+    "tickpick", "vivid seats", "ticket evolution", "mercury", "fanxchange",
+    "axs.com", "songkick", "vendor exchange",
+}
+
 
 # =========================================================================== #
 # Normalization helpers
@@ -309,6 +319,26 @@ def _entity_for(company):
     return target, _norm_entity(target)
 
 
+def _qbo_name_index(pool):
+    """Map client_key -> a representative QBO display name across all entities
+    (preferring a ' (C)' form), so a TicketVault-only client can borrow the
+    exact name QBO uses for that customer elsewhere."""
+    idx = {}
+    for ent in pool.values():
+        for key, (disp, _total) in ent["customers"].items():
+            if key not in idx or ("(C)" in disp and "(C)" not in idx[key]):
+                idx[key] = disp
+    return idx
+
+
+def _synth_qbo_name(cname, qbo_index):
+    """What this client's QBO customer would be called if it existed."""
+    key = _client_key(cname)
+    if key in qbo_index:
+        return qbo_index[key]
+    return f"{cname} (C)" if key in NETWORKS else cname
+
+
 def rebuild_summary(wb, summary_name, blocks, grand_total, pool):
     """Replace the Summary sheet with the reconciliation layout:
     a bold company header, centered client rows, a bold/underlined subtotal at
@@ -316,6 +346,7 @@ def rebuild_summary(wb, summary_name, blocks, grand_total, pool):
     idx = wb.sheetnames.index(summary_name)
     del wb[summary_name]
     ws = wb.create_sheet(summary_name, index=idx)
+    qbo_index = _qbo_name_index(pool)
 
     # header row (centered, bold, grouped over the two value columns)
     ws.merge_cells("A1:B1")
@@ -326,6 +357,7 @@ def rebuild_summary(wb, summary_name, blocks, grand_total, pool):
 
     r = 2
     sub_B, sub_E = [], []          # subtotal cell refs, for the grand total
+    upload_rows = []               # (company, qbo customer, difference) for the QBO Upload tab
 
     for i, blk in enumerate(blocks):
         if i > 0:
@@ -334,8 +366,7 @@ def rebuild_summary(wb, summary_name, blocks, grand_total, pool):
         company = blk["company"]
         _, target_key = _entity_for(company)
         ent = pool.get(target_key)
-        present = ent is not None
-        custs = dict(ent["customers"]) if present else {}
+        custs = dict(ent["customers"]) if ent else {}   # empty when entity absent (e.g. YSW)
 
         _set(ws, r, 1, company, bold=True)     # company header
         r += 1
@@ -346,13 +377,18 @@ def rebuild_summary(wb, summary_name, blocks, grand_total, pool):
             if cbal is not None:
                 _set(ws, r, 2, cbal, money=True)
             key = _client_key(cname)
-            if present and key in custs:
+            if key in custs:
                 disp, total = custs.pop(key)
                 _set(ws, r, 4, disp)
                 _set(ws, r, 5, total, money=True)
                 _set(ws, r, 7, f"=B{r}-E{r}", money=True)
-            elif present:                       # TicketVault client, no QBO match (= $0)
+                upload_rows.append((company, disp, round((cbal or 0) - total, 2)))
+            else:                               # no QBO customer (missing, or whole entity absent)
+                synth = _synth_qbo_name(cname, qbo_index)
+                _set(ws, r, 4, synth)
+                _set(ws, r, 5, 0, money=True)   # it would be $0 in QBO
                 _set(ws, r, 7, f"=B{r}-E{r}", money=True)
+                upload_rows.append((company, synth, round((cbal or 0), 2)))
             r += 1
 
         # QBO customers with no TicketVault client -> append inside the block
@@ -361,9 +397,11 @@ def rebuild_summary(wb, summary_name, blocks, grand_total, pool):
                           key=lambda x: x[0].lower())
         for disp, total in qbo_only:
             _set(ws, r, 1, _strip_c(disp))
+            _set(ws, r, 2, 0, money=True)       # $0 TicketVault balance
             _set(ws, r, 4, disp)
             _set(ws, r, 5, total, money=True)
             _set(ws, r, 7, f"=B{r}-E{r}", money=True)
+            upload_rows.append((company, disp, round(-total, 2)))
             r += 1
         last_client = r - 1
 
@@ -371,15 +409,11 @@ def rebuild_summary(wb, summary_name, blocks, grand_total, pool):
         if last_client >= first_client:
             _set(ws, r, 2, f"=SUM(B{first_client}:B{last_client})",
                  money=True, bold=True, border=TOP_THIN)
+            _set(ws, r, 5, f"=SUM(E{first_client}:E{last_client})",
+                 money=True, bold=True, border=TOP_THIN)
+            _set(ws, r, 7, f"=B{r}-E{r}", money=True, bold=True, border=TOP_THIN)
             sub_B.append(f"B{r}")
-            if present:
-                _set(ws, r, 5, f"=SUM(E{first_client}:E{last_client})",
-                     money=True, bold=True, border=TOP_THIN)
-                _set(ws, r, 7, f"=B{r}-E{r}", money=True, bold=True, border=TOP_THIN)
-                sub_E.append(f"E{r}")
-            else:                               # keep underline continuous on the row
-                _set(ws, r, 5, None, border=TOP_THIN)
-                _set(ws, r, 7, None, border=TOP_THIN)
+            sub_E.append(f"E{r}")
             r += 1
 
     # grand total
@@ -395,6 +429,36 @@ def rebuild_summary(wb, summary_name, blocks, grand_total, pool):
     for col, w in {"A": 26, "B": 14, "C": 3, "D": 28, "E": 14, "F": 3, "G": 14}.items():
         ws.column_dimensions[col].width = w
 
+    ws.freeze_panes = "A2"          # keep the header row visible
+    return upload_rows
+
+
+def build_qbo_upload(wb, rows, index):
+    """Flat tab: Company | Customer (QBO) | Difference. Centered, non-zero only,
+    no subtotals/blanks."""
+    if "QBO Upload" in wb.sheetnames:
+        del wb["QBO Upload"]
+    ws = wb.create_sheet("QBO Upload", index=index)
+
+    _set(ws, 1, 1, "Company", bold=True)
+    _set(ws, 1, 2, "Customer", bold=True)
+    _set(ws, 1, 3, "Difference", bold=True)
+
+    r = 2
+    for company, customer, diff in rows:
+        if round(diff, 2) == 0:                 # skip $0 entries
+            continue
+        _set(ws, r, 1, company)
+        _set(ws, r, 2, customer)
+        _set(ws, r, 3, diff, money=True)
+        r += 1
+
+    ws.freeze_panes = "A2"
+    ws.column_dimensions["A"].width = 22
+    ws.column_dimensions["B"].width = 30
+    ws.column_dimensions["C"].width = 14
+    return ws
+
 
 # =========================================================================== #
 # Orchestration
@@ -407,7 +471,8 @@ def process(tv_files, qbo_files):
     outputs = []        # (filename, bytes)
     for fn, data in tv_files:
         wb, sname, blocks, grand = read_ticketvault(fn, data)
-        rebuild_summary(wb, sname, blocks, grand, pool)
+        upload_rows = rebuild_summary(wb, sname, blocks, grand, pool)
+        build_qbo_upload(wb, upload_rows, index=wb.sheetnames.index(sname) + 1)
         buf = io.BytesIO()
         wb.save(buf)
         wb.close()
