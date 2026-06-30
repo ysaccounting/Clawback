@@ -51,8 +51,6 @@
     padding: .7rem 1.25rem; font-family: inherit; font-weight: 600; font-size: .9rem; cursor: pointer; text-align: center;
     text-decoration: none; transition: background .15s; }
   .btn-download:hover { background: #1F2937; }
-  .btn-zip { background: #fff; color: #374151; border: 1px solid #D1D5DB; }
-  .btn-zip:hover { background: #F9FAFB; border-color: #9CA3AF; }
   .notes { padding: 0 2rem 1.4rem; }
   .notes-title { font-size: .65rem; font-weight: 600; letter-spacing: 2px; text-transform: uppercase;
     color: #9CA3AF; margin-bottom: .45rem; }
@@ -105,14 +103,6 @@
   <div class="results" id="results" style="display:none;"></div>
 </div>
 
-<div class="modal-overlay" id="warnModal">
-  <div class="modal">
-    <div class="modal-title">Heads up</div>
-    <ul class="modal-list" id="warnList"></ul>
-    <button class="modal-ok" id="warnOk">Okay</button>
-  </div>
-</div>
-
 <script>
   const store = { ticketvault: [], qbo: [] };
   const processBtn = document.getElementById('processBtn');
@@ -154,13 +144,6 @@
     processBtn.disabled = store.ticketvault.length === 0 || store.qbo.length === 0;
   }
 
-  const warnModal = document.getElementById('warnModal');
-  document.getElementById('warnOk').addEventListener('click', () => { warnModal.style.display = 'none'; });
-  function showWarnModal(warnings) {
-    document.getElementById('warnList').innerHTML = warnings.map(w => `<li>${w}</li>`).join('');
-    warnModal.style.display = 'flex';
-  }
-
   ['dzTV', 'dzQBO'].forEach(setup);
 
   document.getElementById('clearBtn').addEventListener('click', () => {
@@ -188,14 +171,8 @@
         d.files.forEach(f => {
           html += `<a class="btn-download" href="${f.url}">Download ${f.name}</a>`;
         });
-        if (d.zip_url) html += `<a class="btn-download btn-zip" href="${d.zip_url}">Download all (.zip)</a>`;
         html += '</div>';
-        if (d.notes && d.notes.length) {
-          html += '<div class="notes"><div class="notes-title">Notes</div><ul>'
-            + d.notes.map(n => `<li>${n}</li>`).join('') + '</ul></div>';
-        }
         resultsDiv.innerHTML = html;
-        if (d.warnings && d.warnings.length) showWarnModal(d.warnings);
       }
       resultsDiv.style.display = 'block';
     } catch (err) {

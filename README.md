@@ -21,26 +21,31 @@ against its QBO balance, with a **Difference** column — the "Goldy" layout.
 
 ### Output Summary tab
 
+Each company becomes a block: a **bold company-name header**, centered client
+rows, and a **bold, underlined subtotal row at the bottom**, with a blank row
+between blocks. Columns:
+
 | Col | Content |
 |-----|---------|
-| A | Row Labels — Company (indent 0) / Client (indent 1) |
-| B | Sum of Bal. (TicketVault) |
+| A | Client (and the company name as the block header) |
+| B | TicketVault balance |
 | D | Matched QBO customer (keeps its ` (C)`) |
 | E | QBO balance (customer Total in the matched entity) |
 | G | Difference — `=B−E` |
 
-Company rows carry a QBO subtotal (`=SUM(...)`) and difference; a Grand Total row
-closes the sheet. **All Invoices** and **Non-Sales Queue** are passed through
-untouched. One reconciled file is produced per uploaded invoice file (YS and
-Non-YS stay separate, downloaded individually or as a `.zip`).
+Subtotals are live `=SUM(...)` per block; a double-underlined **Grand Total**
+closes the sheet. All values are centered and money-formatted. **All Invoices**
+and **Non-Sales Queue** are passed through untouched. One reconciled file is
+produced per uploaded invoice file (YS and Non-YS stay separate, downloaded
+individually or as a `.zip`).
 
 ## The mapping
 
 The TicketVault Company → QBO entity mapping lives in `COMPANY_TO_ENTITY` at the
 top of `app.py`. Edit it to add or correct pairs. A company not listed there
 falls back to matching a QBO entity of the same name. If a company's entity isn't
-present in any uploaded report (e.g. it currently has no QBO receivables), the
-QBO columns for that block are left blank and a heads-up is shown.
+present in any uploaded report (e.g. it currently has no QBO receivables, like
+`YSW`), the QBO columns for that block are simply left blank — no prompt.
 
 Client-name aliases (e.g. `Default Vendor` / `Default Customer`) live in
 `CLIENT_ALIASES` just below it.

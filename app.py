@@ -25,13 +25,12 @@ import csv
 import time
 import uuid
 import shutil
-import zipfile
 import tempfile
 from urllib.parse import quote
 
 from flask import Flask, request, jsonify, send_file, send_from_directory, abort
 from openpyxl import load_workbook, Workbook
-from openpyxl.styles import Font, Alignment
+from openpyxl.styles import Font, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 
 app = Flask(__name__, static_folder=None)
@@ -285,9 +284,23 @@ def merge_pools(pools):
 # =========================================================================== #
 
 MONEY = '"$"#,##0.00'
-H_FONT = Font(bold=True)
-IND0 = Alignment(indent=0)
-IND1 = Alignment(indent=1)
+BOLD = Font(bold=True)
+CENTER = Alignment(horizontal="center", vertical="center")
+TOP_THIN = Border(top=Side(style="thin"))
+TOP_DOUBLE = Border(top=Side(style="double"))
+
+
+def _set(ws, r, c, value=None, money=False, bold=False, border=None):
+    """Write a centered cell with optional money format / bold / top border."""
+    cell = ws.cell(row=r, column=c, value=value)
+    cell.alignment = CENTER
+    if money:
+        cell.number_format = MONEY
+    if bold:
+        cell.font = BOLD
+    if border is not None:
+        cell.border = border
+    return cell
 
 
 def _entity_for(company):
@@ -297,58 +310,49 @@ def _entity_for(company):
 
 
 def rebuild_summary(wb, summary_name, blocks, grand_total, pool):
-    """Replace the Summary sheet with the 7-column reconciliation layout."""
+    """Replace the Summary sheet with the reconciliation layout:
+    a bold company header, centered client rows, a bold/underlined subtotal at
+    the bottom of each block, and a blank row between blocks."""
     idx = wb.sheetnames.index(summary_name)
     del wb[summary_name]
     ws = wb.create_sheet(summary_name, index=idx)
 
-    warnings, notes = [], []
-    used_entities = set()
-
-    # header
-    ws["A1"] = "Row Labels"
-    ws["B1"] = "Sum of Bal."
-    ws["D1"] = "QBO Balances"
-    ws["G1"] = "Difference"
-    ws["D1"].font = H_FONT
-    ws["G1"].font = H_FONT
+    # header row (centered, bold, grouped over the two value columns)
+    ws.merge_cells("A1:B1")
+    ws.merge_cells("D1:E1")
+    _set(ws, 1, 1, "TicketVault Balances", bold=True)
+    _set(ws, 1, 4, "QBO Balances", bold=True)
+    _set(ws, 1, 7, "Difference", bold=True)
 
     r = 2
-    company_e_cells = []   # for the grand-total QBO sum
+    sub_B, sub_E = [], []          # subtotal cell refs, for the grand total
 
-    for blk in blocks:
+    for i, blk in enumerate(blocks):
+        if i > 0:
+            r += 1                  # blank spacer between blocks
+
         company = blk["company"]
-        target_disp, target_key = _entity_for(company)
+        _, target_key = _entity_for(company)
         ent = pool.get(target_key)
         present = ent is not None
-        if present:
-            used_entities.add(target_key)
         custs = dict(ent["customers"]) if present else {}
 
-        company_row = r
-        ws.cell(row=r, column=1, value=company)
-        if blk["tv_total"] is not None:
-            ws.cell(row=r, column=2, value=blk["tv_total"]).number_format = MONEY
-        ws.cell(row=r, column=1).alignment = IND0
+        _set(ws, r, 1, company, bold=True)     # company header
         r += 1
 
         first_client = r
-        matched = tv_only = 0
         for cname, cbal in blk["clients"]:
-            ws.cell(row=r, column=1, value=cname).alignment = IND1
+            _set(ws, r, 1, cname)
             if cbal is not None:
-                ws.cell(row=r, column=2, value=cbal).number_format = MONEY
+                _set(ws, r, 2, cbal, money=True)
             key = _client_key(cname)
             if present and key in custs:
                 disp, total = custs.pop(key)
-                ws.cell(row=r, column=4, value=disp)
-                ws.cell(row=r, column=5, value=total).number_format = MONEY
-                ws.cell(row=r, column=7, value=f"=B{r}-E{r}").number_format = MONEY
-                matched += 1
-            elif present:
-                # TicketVault client with no QBO customer in this entity (= $0)
-                ws.cell(row=r, column=7, value=f"=B{r}-E{r}").number_format = MONEY
-                tv_only += 1
+                _set(ws, r, 4, disp)
+                _set(ws, r, 5, total, money=True)
+                _set(ws, r, 7, f"=B{r}-E{r}", money=True)
+            elif present:                       # TicketVault client, no QBO match (= $0)
+                _set(ws, r, 7, f"=B{r}-E{r}", money=True)
             r += 1
 
         # QBO customers with no TicketVault client -> append inside the block
@@ -356,49 +360,40 @@ def rebuild_summary(wb, summary_name, blocks, grand_total, pool):
         qbo_only = sorted((v for v in custs.values() if round(v[1], 2) != 0),
                           key=lambda x: x[0].lower())
         for disp, total in qbo_only:
-            ws.cell(row=r, column=1, value=_strip_c(disp)).alignment = IND1
-            ws.cell(row=r, column=4, value=disp)
-            ws.cell(row=r, column=5, value=total).number_format = MONEY
-            ws.cell(row=r, column=7, value=f"=B{r}-E{r}").number_format = MONEY
+            _set(ws, r, 1, _strip_c(disp))
+            _set(ws, r, 4, disp)
+            _set(ws, r, 5, total, money=True)
+            _set(ws, r, 7, f"=B{r}-E{r}", money=True)
             r += 1
         last_client = r - 1
 
-        # company-row QBO subtotal + difference (only when we have QBO data)
-        if present and last_client >= first_client:
-            ce = f"E{company_row}"
-            ws.cell(row=company_row, column=5,
-                    value=f"=SUM(E{first_client}:E{last_client})").number_format = MONEY
-            ws.cell(row=company_row, column=7,
-                    value=f"=B{company_row}-E{company_row}").number_format = MONEY
-            company_e_cells.append(ce)
-
-        if not present:
-            warnings.append(
-                f"No QBO data for \u201c{company}\u201d (looked for entity "
-                f"\u201c{target_disp}\u201d).")
-        else:
-            bits = []
-            if tv_only:
-                bits.append(f"{tv_only} TicketVault-only client(s)")
-            if qbo_only:
-                bits.append(f"{len(qbo_only)} QBO-only customer(s)")
-            if bits:
-                notes.append(f"{company}: " + ", ".join(bits) + ".")
+        # subtotal row at the bottom of the block (bold, underlined, no label)
+        if last_client >= first_client:
+            _set(ws, r, 2, f"=SUM(B{first_client}:B{last_client})",
+                 money=True, bold=True, border=TOP_THIN)
+            sub_B.append(f"B{r}")
+            if present:
+                _set(ws, r, 5, f"=SUM(E{first_client}:E{last_client})",
+                     money=True, bold=True, border=TOP_THIN)
+                _set(ws, r, 7, f"=B{r}-E{r}", money=True, bold=True, border=TOP_THIN)
+                sub_E.append(f"E{r}")
+            else:                               # keep underline continuous on the row
+                _set(ws, r, 5, None, border=TOP_THIN)
+                _set(ws, r, 7, None, border=TOP_THIN)
+            r += 1
 
     # grand total
-    ws.cell(row=r, column=1, value="Grand Total").alignment = IND0
-    if grand_total is not None:
-        ws.cell(row=r, column=2, value=grand_total).number_format = MONEY
-    if company_e_cells:
-        ws.cell(row=r, column=5,
-                value="=" + "+".join(company_e_cells)).number_format = MONEY
-        ws.cell(row=r, column=7, value=f"=B{r}-E{r}").number_format = MONEY
+    r += 1
+    _set(ws, r, 1, "Grand Total", bold=True)
+    if sub_B:
+        _set(ws, r, 2, "=" + "+".join(sub_B), money=True, bold=True, border=TOP_DOUBLE)
+    if sub_E:
+        _set(ws, r, 5, "=" + "+".join(sub_E), money=True, bold=True, border=TOP_DOUBLE)
+        _set(ws, r, 7, f"=B{r}-E{r}", money=True, bold=True, border=TOP_DOUBLE)
 
     # widths
     for col, w in {"A": 26, "B": 14, "C": 3, "D": 28, "E": 14, "F": 3, "G": 14}.items():
         ws.column_dimensions[col].width = w
-
-    return warnings, notes, used_entities
 
 
 # =========================================================================== #
@@ -407,35 +402,19 @@ def rebuild_summary(wb, summary_name, blocks, grand_total, pool):
 
 def process(tv_files, qbo_files):
     pools = [read_qbo(fn, data) for fn, data in qbo_files]
-    pool, conflicts = merge_pools(pools)
+    pool, _ = merge_pools(pools)
 
     outputs = []        # (filename, bytes)
-    all_warnings = []
-    all_notes = []
-    used_entities = set()
-    if conflicts:
-        all_notes.append("Duplicate QBO customers across reports (last wins): "
-                         + ", ".join(sorted(set(conflicts))[:8]))
-
     for fn, data in tv_files:
         wb, sname, blocks, grand = read_ticketvault(fn, data)
-        w, n, used = rebuild_summary(wb, sname, blocks, grand, pool)
+        rebuild_summary(wb, sname, blocks, grand, pool)
         buf = io.BytesIO()
         wb.save(buf)
         wb.close()
         out_name = re.sub(r"\.xlsx$", "", fn, flags=re.I) + " (Reconciled).xlsx"
         outputs.append((out_name, buf.getvalue()))
-        all_warnings.extend(w)
-        all_notes.extend(n)
-        used_entities |= used
 
-    # entities present in QBO but not mapped to any TicketVault company (once)
-    for k, v in pool.items():
-        if k not in used_entities:
-            all_notes.append(f"QBO entity \u201c{v['display']}\u201d had no "
-                             f"TicketVault company.")
-
-    return outputs, all_warnings, all_notes
+    return outputs
 
 
 # =========================================================================== #
@@ -476,7 +455,7 @@ def process_route():
         return jsonify({"error": "Please upload at least one QBO A/R Aging report."}), 400
 
     try:
-        outputs, warnings, notes = process(tv, qbo)
+        outputs = process(tv, qbo)
     except Exception as exc:
         return jsonify({"error": f"{type(exc).__name__}: {exc}"}), 500
 
@@ -492,12 +471,7 @@ def process_route():
                            "url": f"/download/{token}/{quote(safe)}"})
     _cleanup_old()
 
-    return jsonify({
-        "files": files_meta,
-        "zip_url": f"/download/{token}?zip=1" if len(files_meta) > 1 else None,
-        "warnings": warnings,
-        "notes": notes,
-    })
+    return jsonify({"files": files_meta})
 
 
 @app.route("/download/<token>")
@@ -509,15 +483,6 @@ def download(token, fname=None):
     xlsx = [f for f in os.listdir(folder) if f.lower().endswith(".xlsx")]
     if not xlsx:
         abort(404)
-
-    if request.args.get("zip") == "1":
-        mem = io.BytesIO()
-        with zipfile.ZipFile(mem, "w", zipfile.ZIP_DEFLATED) as z:
-            for f in xlsx:
-                z.write(os.path.join(folder, f), arcname=f)
-        mem.seek(0)
-        return send_file(mem, mimetype="application/zip",
-                         as_attachment=True, download_name="Reconciled.zip")
 
     pick = fname if (fname and fname in xlsx) else xlsx[0]
     return send_file(
