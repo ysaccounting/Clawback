@@ -26,6 +26,7 @@ import time
 import uuid
 import shutil
 import tempfile
+from datetime import datetime
 from urllib.parse import quote
 
 from flask import Flask, request, jsonify, send_file, send_from_directory, abort
@@ -112,6 +113,18 @@ def _client_key(name):
 def _strip_c(name):
     """Display form without the trailing ' (C)'."""
     return re.sub(r"\s*\(C\)\s*$", "", str(name or "").strip())
+
+
+def _date_from_filename(fn):
+    """Pull a M-D-YYYY style date out of a filename (e.g. 'Invoices_6-30-2026...')."""
+    m = re.search(r"(\d{1,2})[-_/.](\d{1,2})[-_/.](\d{4})", fn or "")
+    if not m:
+        return None
+    mo, da, yr = (int(x) for x in m.groups())
+    try:
+        return datetime(yr, mo, da)
+    except ValueError:
+        return None
 
 
 # =========================================================================== #
@@ -433,30 +446,35 @@ def rebuild_summary(wb, summary_name, blocks, grand_total, pool):
     return upload_rows
 
 
-def build_qbo_upload(wb, rows, index):
-    """Flat tab: Company | Customer (QBO) | Difference. Centered, non-zero only,
-    no subtotals/blanks."""
+def build_qbo_upload(wb, rows, index, date=None):
+    """Flat tab: Company | Date | Customer (QBO) | Difference. Centered,
+    non-zero only, no subtotals/blanks. Date is the month-end from the filename."""
     if "QBO Upload" in wb.sheetnames:
         del wb["QBO Upload"]
     ws = wb.create_sheet("QBO Upload", index=index)
 
     _set(ws, 1, 1, "Company", bold=True)
-    _set(ws, 1, 2, "Customer", bold=True)
-    _set(ws, 1, 3, "Difference", bold=True)
+    _set(ws, 1, 2, "Date", bold=True)
+    _set(ws, 1, 3, "Customer", bold=True)
+    _set(ws, 1, 4, "Difference", bold=True)
 
     r = 2
     for company, customer, diff in rows:
         if round(diff, 2) == 0:                 # skip $0 entries
             continue
         _set(ws, r, 1, company)
-        _set(ws, r, 2, customer)
-        _set(ws, r, 3, diff, money=True)
+        dc = _set(ws, r, 2, date)
+        if date is not None:
+            dc.number_format = "m/d/yyyy"
+        _set(ws, r, 3, customer)
+        _set(ws, r, 4, diff, money=True)
         r += 1
 
     ws.freeze_panes = "A2"
     ws.column_dimensions["A"].width = 22
-    ws.column_dimensions["B"].width = 30
-    ws.column_dimensions["C"].width = 14
+    ws.column_dimensions["B"].width = 12
+    ws.column_dimensions["C"].width = 30
+    ws.column_dimensions["D"].width = 14
     return ws
 
 
@@ -472,7 +490,8 @@ def process(tv_files, qbo_files):
     for fn, data in tv_files:
         wb, sname, blocks, grand = read_ticketvault(fn, data)
         upload_rows = rebuild_summary(wb, sname, blocks, grand, pool)
-        build_qbo_upload(wb, upload_rows, index=wb.sheetnames.index(sname) + 1)
+        build_qbo_upload(wb, upload_rows, index=wb.sheetnames.index(sname) + 1,
+                         date=_date_from_filename(fn))
         buf = io.BytesIO()
         wb.save(buf)
         wb.close()
