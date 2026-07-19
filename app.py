@@ -25,6 +25,7 @@ import csv
 import time
 import uuid
 import shutil
+import zipfile
 import tempfile
 from datetime import datetime
 from urllib.parse import quote
@@ -482,6 +483,32 @@ def build_qbo_upload(wb, rows, index, date=None):
 # Orchestration
 # =========================================================================== #
 
+def _sanitize_xlsx(data):
+    """Strip empty ``<v></v>`` / ``<v/>`` cached-value elements that openpyxl
+    emits after a formula (``<f>...</f>``) when the formula has no cached result.
+
+    Excel reads that empty value as the formula's cached number, fails to parse
+    "" as a double, and shows the "We found a problem with some content… recover"
+    dialog — whose repair pass silently drops cell data (e.g. the TicketVault
+    column). Removing the empty ``<v>`` leaves a bare ``<f>``; because the
+    workbook is written with fullCalcOnLoad, Excel recomputes every formula on
+    open. Everything else in the package is preserved byte-for-byte.
+    """
+    src, dst = io.BytesIO(data), io.BytesIO()
+    empty_v = re.compile(r"(</f>)<v\s*/>|(</f>)<v>\s*</v>")
+    with zipfile.ZipFile(src) as zin, \
+            zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            content = zin.read(item.filename)
+            if item.filename.startswith("xl/worksheets/") and \
+                    item.filename.endswith(".xml"):
+                text = content.decode("utf-8")
+                text = empty_v.sub(lambda m: m.group(1) or m.group(2), text)
+                content = text.encode("utf-8")
+            zout.writestr(item, content)
+    return dst.getvalue()
+
+
 def process(tv_files, qbo_files):
     pools = [read_qbo(fn, data) for fn, data in qbo_files]
     pool, _ = merge_pools(pools)
@@ -496,7 +523,7 @@ def process(tv_files, qbo_files):
         wb.save(buf)
         wb.close()
         out_name = re.sub(r"\.xlsx$", "", fn, flags=re.I) + " (Reconciled).xlsx"
-        outputs.append((out_name, buf.getvalue()))
+        outputs.append((out_name, _sanitize_xlsx(buf.getvalue())))
 
     return outputs
 
