@@ -32,7 +32,7 @@ from urllib.parse import quote
 
 from flask import Flask, request, jsonify, send_file, send_from_directory, abort
 from openpyxl import load_workbook, Workbook
-from openpyxl.styles import Font, Alignment, Border, Side
+from openpyxl.styles import Font, Alignment, Border, Side, PatternFill
 from openpyxl.utils import get_column_letter
 
 app = Flask(__name__, static_folder=None)
@@ -74,15 +74,28 @@ CLIENT_ALIASES = [
     {"default vendor", "default customer", "default"},
 ]
 
-# "Regular networks" (marketplaces). Used only as a fallback to decide whether a
-# TicketVault-only client should show a synthesized " (C)" QBO name when that
-# client doesn't appear in any uploaded QBO report. Names already present in QBO
-# use their actual form. Keys are normalized (lowercase, no " (C)").
+# The 10 marketplace "networks". This set drives two things:
+#   1. QBO Upload tab: ONLY these clients produce upload entries. Everything else
+#      (offsite / direct invoices) is skipped and instead highlighted yellow on
+#      the Summary tab as a visible "no entry created" flag.
+#   2. Naming fallback: a TicketVault-only client in this set gets a synthesized
+#      " (C)" QBO name when it isn't present in any uploaded QBO report.
+# Keys are normalized (lowercase, trailing " (C)" stripped). Edit this list to
+# change which clients are treated as networks.
 NETWORKS = {
-    "gametime", "gotickets", "seatgeek", "stubhub", "ticketnetwork", "ticketsnow",
-    "tickpick", "vivid seats", "ticket evolution", "mercury", "fanxchange",
-    "axs.com", "songkick", "vendor exchange",
+    "gametime",
+    "gotickets",
+    "seatgeek",
+    "stubhub",
+    "ticketnetwork",
+    "ticketsnow",
+    "tickpick",
+    "vivid seats",
+    "ticket evolution",
+    "mercury",
 }
+# Not currently counted as networks (add to NETWORKS above if they should be):
+# "fanxchange", "axs.com", "songkick", "vendor exchange".
 
 
 # =========================================================================== #
@@ -312,6 +325,19 @@ BOLD = Font(bold=True)
 CENTER = Alignment(horizontal="center", vertical="center")
 TOP_THIN = Border(top=Side(style="thin"))
 TOP_DOUBLE = Border(top=Side(style="double"))
+YELLOW = PatternFill(start_color="FFFF00", end_color="FFFF00", fill_type="solid")
+
+
+def _is_network(name):
+    """True if this client/customer is one of the 10 marketplace networks."""
+    return _client_key(name) in NETWORKS
+
+
+def _flag_non_network(ws, r, last_col=7):
+    """Highlight a full client row yellow (cols A..G) to flag that no QBO Upload
+    entry is created for it."""
+    for c in range(1, last_col + 1):
+        ws.cell(row=r, column=c).fill = YELLOW
 
 
 def _set(ws, r, c, value=None, money=False, bold=False, border=None):
@@ -396,13 +422,20 @@ def rebuild_summary(wb, summary_name, blocks, grand_total, pool):
                 _set(ws, r, 4, disp)
                 _set(ws, r, 5, total, money=True)
                 _set(ws, r, 7, f"=B{r}-E{r}", money=True)
-                upload_rows.append((company, disp, round((cbal or 0) - total, 2)))
+                diff = round((cbal or 0) - total, 2)
             else:                               # no QBO customer (missing, or whole entity absent)
                 synth = _synth_qbo_name(cname, qbo_index)
                 _set(ws, r, 4, synth)
                 _set(ws, r, 5, 0, money=True)   # it would be $0 in QBO
                 _set(ws, r, 7, f"=B{r}-E{r}", money=True)
-                upload_rows.append((company, synth, round((cbal or 0), 2)))
+                disp = synth
+                diff = round((cbal or 0), 2)
+            # QBO Upload entries are created for the 10 networks only; offsite /
+            # direct invoices are skipped and flagged yellow on this Summary tab.
+            if _is_network(cname):
+                upload_rows.append((company, disp, diff))
+            else:
+                _flag_non_network(ws, r)
             r += 1
 
         # QBO customers with no TicketVault client -> append inside the block
@@ -415,7 +448,10 @@ def rebuild_summary(wb, summary_name, blocks, grand_total, pool):
             _set(ws, r, 4, disp)
             _set(ws, r, 5, total, money=True)
             _set(ws, r, 7, f"=B{r}-E{r}", money=True)
-            upload_rows.append((company, disp, round(-total, 2)))
+            if _is_network(disp):
+                upload_rows.append((company, disp, round(-total, 2)))
+            else:
+                _flag_non_network(ws, r)
             r += 1
         last_client = r - 1
 
